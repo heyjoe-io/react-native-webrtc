@@ -73,6 +73,7 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
 @property (nonatomic, strong, nullable) NSError *recordingSetupError;
 @property (nonatomic, assign) int encodedFrameCount;
 @property (nonatomic, assign) int audioFrameCount;
+@property (nonatomic, assign) float audioPeakAbs;   // running |max| over the take's first seconds
 @property (nonatomic) CVPixelBufferPoolRef scaleBufferPool;
 @property (nonatomic, assign) int writerTargetWidth;
 @property (nonatomic, assign) int writerTargetHeight;
@@ -165,6 +166,18 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
                                                      name:AVAudioSessionInterruptionNotification
                                                    object:[AVAudioSession sharedInstance]];
 
+        // ROUTE CHANGES. The capture audio input binds to whatever the route was at
+        // the moment it was added. WebRTC settles the session AFTER our camera comes
+        // up (and again on every headset/Bluetooth change), so an input added early
+        // ends up bound to a route that is no longer live and delivers pure zeros.
+        // Re-binding on each route change keeps it correct BEFORE the operator hits
+        // record -- doing it at record time works too, but costs the first ~2s of a
+        // take while the session reconfigures.
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(_handleRouteChange:)
+                                                     name:AVAudioSessionRouteChangeNotification
+                                                   object:[AVAudioSession sharedInstance]];
+
         [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(deviceOrientationDidChange:)
@@ -254,6 +267,19 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
 /// never re-added, so a take started after the call still feeds from the input that
 /// was captured in the degraded state. Removing and re-adding it forces
 /// AVFoundation to renegotiate the format against the restored session.
+- (void)_handleRouteChange:(NSNotification *)notification {
+    NSUInteger reason = [notification.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+    // Ignore the no-op reasons; everything else can move the input device.
+    if (reason == AVAudioSessionRouteChangeReasonCategoryChange) {
+        return;
+    }
+    AVAudioSessionPortDescription *inPort =
+        [AVAudioSession sharedInstance].currentRoute.inputs.firstObject;
+    NSLog(@"[HeyJoeCapturer] Route changed (reason=%lu) -> input type=%@; re-binding capture audio",
+          (unsigned long)reason, inPort.portType ?: @"(none)");
+    [self _rebuildAudioInput];
+}
+
 - (void)_handleAudioInterruption:(NSNotification *)notification {
     NSUInteger type = [notification.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
 
@@ -443,6 +469,15 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
 
         // Create capture session
         self.captureSession = [[AVCaptureSession alloc] init];
+        // HeyJoe (2026-10-09): NEVER let this capture session reconfigure the app's shared
+        // AVAudioSession. The call (WebRTC) owns that session; with the default YES,
+        // AVFoundation re-categorises it every time the camera starts -- i.e. on every
+        // room switch, at the exact moment the call's audio is being (re)started -- and
+        // again whenever _rebuildAudioInput re-adds the mic. That restarts the call's
+        // audio unit mid-call: "works, then lags, then drops out" after a lobby->main pull.
+        // The call's PlayAndRecord category already permits our microphone input, so
+        // recording audio is unaffected.
+        self.captureSession.automaticallyConfiguresApplicationAudioSession = NO;
         [self.captureSession beginConfiguration];
 
         // Add video input
@@ -518,6 +553,14 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
         self.isCapturing = YES;
 
         NSLog(@"[HeyJoeCapturer] Capture session started at %dx%d", self.videoWidth, self.videoHeight);
+
+        // WebRTC finishes configuring the shared session a beat after our camera
+        // starts, so the input added during setup is bound to the pre-WebRTC route.
+        // Re-bind once things have settled; by record time the mic is already live.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self _rebuildAudioInput];
+        });
 
         if (completionHandler) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1010,9 +1053,17 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
     // The real failure is the capture AUDIO INPUT dying (typically after a phone
     // call), which shows up as audio buffers ARRIVING FAR BELOW THE EXPECTED RATE
     // — see the delivery-rate check in the video path. Not as a session mode.
-    if (hwRate > 0 && hwRate < 32000.0) {
-        return [NSString stringWithFormat:@"microphone rate dropped to %.0f Hz", hwRate];
-    }
+    // ⛔ DO NOT CHECK THE SESSION SAMPLE RATE HERE EITHER. Tried 2026-09-17,
+    // reverted 2026-09-18: WebRTC's voice-processing audio unit runs the shared
+    // AVAudioSession at 16 kHz for the DURATION OF EVERY CALL, so a `< 32000`
+    // threshold tripped on the first audio buffer of every take and stopped all
+    // recording (~56ms in, "microphone rate dropped to 16000 Hz"). That rate is a
+    // consequence of the very VoiceChat mode the note above says not to test —
+    // same trap, different symptom. The rate is normal; it is not evidence.
+    //
+    // The delivery-rate check in the video path is the detector that actually
+    // catches the 2026-09-17 failure. Leave the diagnosis to it.
+    (void)hwRate;
     return nil;
 }
 
@@ -1074,10 +1125,11 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
             // Refuse to record a take we already know will be unusable.
             if (!self.audioGuardChecked) {
                 self.audioGuardChecked = YES;
+                // NOTE: no capture-format rate check here, for the same reason the
+                // session-rate check was removed — the capture format follows the
+                // voice-processed session, so in a call inASBD->mSampleRate is 16 kHz
+                // on a perfectly healthy take and this tripped every recording.
                 NSString *problem = [self _audioPathProblemReason];
-                if (!problem && inASBD && inASBD->mSampleRate > 0 && inASBD->mSampleRate < 32000.0) {
-                    problem = [NSString stringWithFormat:@"capture sample rate is %.0f Hz", inASBD->mSampleRate];
-                }
                 if (problem) {
                     if (stereoBuffer) CFRelease(stereoBuffer);
                     CFRelease(sampleBuffer);
@@ -1085,6 +1137,30 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
                     return;
                 }
             }
+        }
+        // LEVEL MEASUREMENT. Buffer COUNT cannot detect the real failure: a dead
+        // mic still clocks buffers at the full rate, they just carry constant DC
+        // (2026-09-18 takes: 47 buffers/sec, mean == max == -91 dB). Only the
+        // signal level distinguishes a silent take from a good one.
+        {
+            CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
+            size_t blen = 0; char *bptr = NULL;
+            if (bb && CMBlockBufferGetDataPointer(bb, 0, NULL, &blen, &bptr) == noErr && bptr) {
+                const SInt16 *pcm = (const SInt16 *)bptr;
+                size_t n = blen / sizeof(SInt16);
+                SInt32 peak = 0;
+                for (size_t i = 0; i < n; i++) {
+                    SInt32 v = pcm[i] < 0 ? -(SInt32)pcm[i] : (SInt32)pcm[i];
+                    if (v > peak) peak = v;
+                }
+                float norm = (float)peak / 32768.0f;
+                if (norm > self.audioPeakAbs) self.audioPeakAbs = norm;
+            }
+        }
+        if (self.audioFrameCount == 140) {
+            float db = self.audioPeakAbs > 0.0f ? 20.0f * log10f(self.audioPeakAbs) : -120.0f;
+            NSLog(@"[HeyJoeCapturer] AUDIO LEVEL after ~3s: peak %.1f dBFS %@",
+                  db, db < -80.0f ? @"<<< DEAD MIC - TAKE WILL BE SILENT" : @"(ok)");
         }
         self.audioFrameCount++;
         if (![self.audioWriterInput appendSampleBuffer:bufferToAppend]) {
@@ -1227,6 +1303,7 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
         self.recordingSetupError = nil;
         self.encodedFrameCount = 0;
         self.audioFrameCount = 0;
+        self.audioPeakAbs = 0.0f;
         self.lastRecordingFailurePoint = nil;
         self.recordingCompletionHandler = nil;
 
@@ -1235,6 +1312,21 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
         self.recordingStarting = YES;
         // recordingActive stays NO until we actually transition to Recording
         // (after compression session is set up on first frame dispatch)
+
+        // MIC HANDOVER (2026-09-18). WebRTC's voice-processing unit owns the mic for
+        // the whole call. On iOS 26.7 our SECOND capture input on the same device
+        // comes up attached but DEAD -- buffers clock at the full ~47/sec carrying
+        // constant zeros (measured peak -120 dBFS). Re-adding the input here, after
+        // WebRTC has finished configuring the session, is the cheap shot at making
+        // the handover work; the log line below records which port we actually bound
+        // to so a failure tells us whether it is routing or arbitration.
+        {
+            AVAudioSession *sess = [AVAudioSession sharedInstance];
+            AVAudioSessionPortDescription *inPort = sess.currentRoute.inputs.firstObject;
+            NSLog(@"[HeyJoeCapturer] PRE-TAKE AUDIO: port=%@ type=%@ cat=%@ mode=%@ rate=%.0f inputAvailable=%d",
+                  inPort.portName ?: @"(none)", inPort.portType ?: @"(none)",
+                  sess.category, sess.mode, sess.sampleRate, sess.isInputAvailable);
+        }
 
         NSLog(@"[HeyJoeCapturer] startRecordingToURL: isCapturing=%d, recordingState=%ld, "
               "existingWriter=%@(status=%ld), target=%s, URL=%@",
@@ -1424,6 +1516,7 @@ static CGRect HJCenteredSixteenNineCrop(int width, int height) {
     self.recordingSetupError = nil;
     self.encodedFrameCount = 0;
     self.audioFrameCount = 0;
+        self.audioPeakAbs = 0.0f;
     self.pixelBufferAdaptor = nil;
     if (self.scaleBufferPool) {
         CVPixelBufferPoolRelease(self.scaleBufferPool);
